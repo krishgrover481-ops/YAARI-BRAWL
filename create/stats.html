@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Yaari Brawl · Stats</title>
+<style>
+:root{color-scheme:dark;--bg:#140c08;--card:#2c1d10;--ink:#fbe7b5;--gold:#f4c21b;--red:#e2341d;--muted:#cdb98f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.wrap{max-width:900px;margin:0 auto;padding:20px max(4vw,14px) 48px}
+h1{font-size:clamp(26px,5vw,38px);color:var(--gold);margin:0}
+h2{font-size:19px;color:var(--gold);margin:0 0 10px}
+.sub{color:var(--muted);margin:4px 0 0}
+.card{background:var(--card);border:2px solid #4a3220;border-radius:14px;padding:14px;margin-top:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
+.kpi{background:#1f140b;border-radius:10px;padding:10px 12px}
+.kpi b{display:block;font-size:28px;font-variant-numeric:tabular-nums;color:#fff6da}
+.kpi span{font-size:13px;color:var(--muted)}
+.row{display:grid;grid-template-columns:minmax(120px,190px) minmax(0,1fr) 92px;gap:10px;align-items:center;margin:7px 0}
+.row .lab{font-size:14px}
+.bar{height:14px;background:#1f140b;border-radius:7px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--gold);border-radius:7px;transition:width .3s}
+.row .num{text-align:end;font-variant-numeric:tabular-nums;font-size:14px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:6px 8px;text-align:end;border-bottom:1px solid #4a3220}
+th:first-child,td:first-child{text-align:start}
+th{color:var(--muted);font-weight:600;font-size:13px}
+.note{font-size:13px;color:var(--muted);margin:8px 0 0}
+#status{font-size:14px;color:var(--muted);margin-top:8px}
+a{color:var(--gold)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Yaari Brawl stats</h1>
+  <p class="sub">Anonymous counts from the <a href="./">create-your-own-fighter edition</a>. One "player" is one phone or browser.</p>
+  <p id="status" role="status">Loading…</p>
+
+  <div class="card"><h2>Headline</h2><div class="grid" id="kpis"></div></div>
+
+  <div class="card"><h2>Funnel: what share of players get how far</h2><div id="funnel"></div>
+    <p class="note">Percentages are of all players who opened the page.</p></div>
+
+  <div class="card"><h2>Coming back</h2><div id="ret"></div>
+    <p class="note">Day-7 return only counts players whose first visit was at least 7 days ago, so it reads low for the first week.</p></div>
+
+  <div class="card"><h2>Online matches</h2><div id="online"></div></div>
+
+  <div class="card"><h2>Most picked powers</h2><div id="powers"></div></div>
+
+  <div class="card"><h2>Last 7 days</h2>
+    <table><thead><tr><th>Day</th><th>New players</th><th>Active players</th></tr></thead><tbody id="days"></tbody></table></div>
+
+  <p class="note">Counters are public and anyone could inflate them, so treat sudden jumps with suspicion.</p>
+</div>
+<script>
+(function(){
+  const qs=new URLSearchParams(location.search);
+  const API=qs.get('api')||'https://abacus.jasoncameron.dev', NS=qs.get('ns')||'yaaribrawl-create-v1';
+  const POWERS={rage:'Rage Suplex',flurry:'20-Punch Flurry',sleep:'Fake Sleep RKO',smoke:'Smoke Break',cry:'Cry Baby Trap',standup:'Cringe Comedy',cheat:'Cheat Code',petrol:'Petrol Splash'};
+  const dayStr=d=>d.getFullYear()+String(d.getMonth()+1).padStart(2,'0')+String(d.getDate()).padStart(2,'0');
+  const days=[...Array(7)].map((_,i)=>{ const d=new Date(); d.setDate(d.getDate()-i); return d; });
+  const keys=['devices_new','devices_created','devices_played','devices_online','returned_any','returned_day1','returned_day7plus','fighters_created','device_days',
+    'match_cpu','match_host','finish_cpu','finish_host','finish_guest','online_try_host','online_try_guest','online_connected_host','online_connected_guest','online_fail_host','online_fail_guest','online_dropped',
+    ...Object.keys(POWERS).map(k=>'power_'+k), ...days.flatMap(d=>['new_'+dayStr(d),'active_'+dayStr(d)])];
+  const V={}; const v=k=>V[k]||0;
+  const pct=(a,b)=>b?Math.round(a/b*100)+'%':'–';
+  const esc=t=>String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  function bars(el,rows,max){ el.innerHTML=rows.map(([lab,n,extra])=>`<div class="row"><span class="lab">${esc(lab)}</span><span class="bar"><i style="width:${max?Math.min(100,n/max*100):0}%"></i></span><span class="num">${n}${extra?' · '+extra:''}</span></div>`).join(''); }
+  function render(){
+    const P=v('devices_new');
+    document.getElementById('kpis').innerHTML=[
+      [P,'players'],[v('fighters_created'),'fighters created'],[v('match_cpu')+v('match_host'),'matches started'],[pct(v('returned_day1'),P),'came back next day']
+    ].map(([b,s])=>`<div class="kpi"><b>${b}</b><span>${s}</span></div>`).join('');
+    bars(document.getElementById('funnel'),[
+      ['Opened the page',P,'100%'],['Created a fighter',v('devices_created'),pct(v('devices_created'),P)],['Played a match',v('devices_played'),pct(v('devices_played'),P)],
+      ['Played online',v('devices_online'),pct(v('devices_online'),P)],['Came back another day',v('returned_any'),pct(v('returned_any'),P)]],P);
+    bars(document.getElementById('ret'),[['Back the next day',v('returned_day1'),pct(v('returned_day1'),P)],['Back after 7+ days',v('returned_day7plus'),pct(v('returned_day7plus'),P)],
+      ['Average days played per player',P?+(v('device_days')/P).toFixed(1):0]],P);
+    const tg=v('online_try_guest'), cg=v('online_connected_guest');
+    bars(document.getElementById('online'),[['Matches hosted',v('online_try_host')],['Join attempts',tg],['Joins that connected',cg,pct(cg,tg)],['Joins that failed',v('online_fail_guest'),pct(v('online_fail_guest'),tg)],
+      ['Dropped mid-match',v('online_dropped')],['Online matches started',v('match_host')],['Online matches finished',v('finish_host')]],Math.max(tg,v('online_try_host'),1));
+    const pw=Object.entries(POWERS).map(([k,n])=>[n,v('power_'+k)]).sort((a,b)=>b[1]-a[1]);
+    bars(document.getElementById('powers'),pw,Math.max(1,...pw.map(r=>r[1])));
+    document.getElementById('days').innerHTML=days.map(d=>`<tr><td>${d.toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short'})}</td><td>${v('new_'+dayStr(d))}</td><td>${v('active_'+dayStr(d))}</td></tr>`).join('');
+  }
+  render();
+  let i=0, failed=0; const st=document.getElementById('status');
+  function next(){
+    if(i>=keys.length){ st.textContent=failed?`Loaded, but ${failed} numbers could not be fetched. Reload to try again.`:'Up to date as of '+new Date().toLocaleTimeString()+'.'; return; }
+    const k=keys[i++]; st.textContent=`Loading… ${i} of ${keys.length}`;
+    fetch(API+'/get/'+NS+'/'+k,{credentials:'omit'}).then(r=>r.status===404?{value:0}:r.ok?r.json():Promise.reject(r.status))
+      .then(j=>{ V[k]=+j.value||0; render(); }).catch(()=>{ failed++; }).finally(()=>setTimeout(next,360));
+  }
+  next();
+})();
+</script>
+</body>
+</html>

@@ -198,7 +198,7 @@ body.playing .topnav{display:none}
   </div>
   <p class="note">Make as many fighters as you like. They are saved on your phone, and your friend gets yours automatically when you play online.</p>
 </div></section>
-<footer class="foot"><div class="wrap">Yaari Brawl · Only add people who said yes. Photos stay on your phone and are only sent to the friend you play with.</div></footer>
+<footer class="foot"><div class="wrap">Yaari Brawl · Only add people who said yes. Photos stay on your phone and are only sent to the friend you play with. We count anonymous plays (no names, photos or personal details) to improve the game.</div></footer>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 /* Yaari Brawl standalone: phone-to-phone online play.
@@ -582,7 +582,26 @@ function renderRoster(){
 renderRoster();
 
 /* ---------- online: a friend's custom fighter arrives with their pick ---------- */
+/* ---------- anonymous stats: counts only, no names, photos or ids ---------- */
+const STATS_NS=window.__YB_STATS_NS||'yaaribrawl-create-v1';
+const STATS_URL=window.__YB_STATS_URL||'https://abacus.jasoncameron.dev';
+let statsQ=[], statsBusy=false;
+function hit(key){ if(!/^[A-Za-z0-9_.-]{3,64}$/.test(key)) return; statsQ.push(key); pumpStats(); }
+function pumpStats(){ if(statsBusy||!statsQ.length) return; statsBusy=true; const k=statsQ.shift();
+  fetch(STATS_URL+'/hit/'+STATS_NS+'/'+k,{mode:'cors',keepalive:true,credentials:'omit'}).catch(()=>{}).finally(()=>{ setTimeout(()=>{ statsBusy=false; pumpStats(); },400); }); }
+const dayStr=d=>d.getFullYear()+String(d.getMonth()+1).padStart(2,'0')+String(d.getDate()).padStart(2,'0');
+function once(flag){ try{ const f=JSON.parse(localStorage.getItem('ybStats.flags')||'{}'); if(f[flag]) return false; f[flag]=1; localStorage.setItem('ybStats.flags',JSON.stringify(f)); return true; }catch(e){ return false; } }
+(function visit(){ try{
+  const now=new Date(), today=dayStr(now); let first=localStorage.getItem('ybStats.first');
+  if(!first){ first=String(Date.now()); localStorage.setItem('ybStats.first',first); hit('devices_new'); hit('new_'+today); }
+  if(localStorage.getItem('ybStats.last')!==today){ localStorage.setItem('ybStats.last',today); hit('active_'+today); hit('device_days');
+    const f0=new Date(+first); f0.setHours(0,0,0,0); const t0=new Date(now); t0.setHours(0,0,0,0); const days=Math.round((t0-f0)/864e5);
+    if(days>=1&&once('ret1')) hit('returned_any'); if(days===1&&once('d1')) hit('returned_day1'); if(days>=7&&once('d7')) hit('returned_day7plus'); }
+}catch(e){} })();
 window.YBX={
+  track(e){ const k=String(e).replace(/[^a-z0-9_]/gi,'').slice(0,40); if(k.length<3) return; hit(k);
+    if(/^match_(cpu|host|guest)$/.test(k)&&once('played')) hit('devices_played');
+    if(/^online_connected_/.test(k)&&once('online')) hit('devices_online'); },
   specOf(k){ const r=ROSTER[k]; if(!r||!r.custom) return null; return r.spec; },
   register(raw){ const sp=cleanSpec(raw); if(!sp||!sp.head) return null; const k='c_'+sp.id;
     if(ROSTER[k]&&ROSTER[k].custom&&JSON.stringify(ROSTER[k].spec)===JSON.stringify(sp)) return k;
@@ -745,6 +764,7 @@ $('stSave').onclick=()=>{
   const sp=cleanSpec(ST); const list=MINE.filter(s=>s.id!==sp.id); list.unshift(sp);
   if(!saveMine(list.slice(0,16))){ $('stErr').textContent='Your phone is out of space for fighters. Delete one and try again.'; return; }
   MINE=list.slice(0,16); const d=buildFighter(sp); ROSTER[d.key]=d;
+  if(!ST._edit){ hit('fighters_created'); if(once('created')) hit('devices_created'); for(const k of sp.powers) hit('power_'+k); }
   closeStudio(); renderRoster(); paintLineup();
   if(sel.mode==='online'){ sel.p=[d.key,null]; netPick(); } else if(!sel.p[0]||sel.p[0]===d.key) sel.p=[d.key,sel.p[1]===d.key?null:sel.p[1]]; else sel.p=[d.key,null];
   renderSel(); paintCards();
@@ -1251,7 +1271,9 @@ const arena=document.createElement('canvas'); arena.width=W; arena.height=H;
 
 /* ---------- game flow ---------- */
 const G={phase:'menu',mode:'2p',pick:'',t:0,round:1,timer:60,fighters:[]};
+function track(e){ try{ if(window.YBX&&YBX.track) YBX.track(e); }catch(_){} }
 function startMatch(mode,p1,p2){
+  track('match_'+mode);
   if(mode==='host'){ NET.res=null; NET.remoteCount={...(NET.friend?.presence.inp?.c||{})}; NET.lobby?.presence({host:null}).catch(()=>{}); }
   audio(); buildTouch(mode); touchEl.classList.add('live'); document.body.classList.add('playing'); G.mode=mode; G.picks=[p1,p2];
   G.fighters=[new Fighter(ROSTER[p1],0),new Fighter(ROSTER[p2],1)];
@@ -1275,6 +1297,7 @@ function finishRound(){
 }
 function showResult(w,l){
   if(G.phase!=='over') return;
+  track('finish_'+G.mode);
   document.getElementById('resultTxt').textContent=w.d.name+' WINS';
   const who=G.mode==='cpu'?(w.slot===0?'You beat the CPU':'The CPU got you this time'):G.mode==='host'?(w.slot===0?'You win':'Your friend wins'):'Player '+(w.slot+1)+' takes it';
   if(G.mode==='host') NET.res={w:w.slot,ws:[G.fighters[0].wins,G.fighters[1].wins]};
@@ -1329,17 +1352,19 @@ function renderNet(){
 async function openRoom(code,role){
   NET.msg=''; NET.code=code; NET.role=role; NET.friend=null; NET.lastV=-1; NET.lastSeq=0; NET.myCount={}; NET.sentKey=''; renderNet();
   window.yaariRole=role;
+  NET.tracked=false; track('online_try_'+role);
   try{ NET.room=await NET.lobby.join('rcp-'+code); }catch(e){ NET.role=null; NET.room=null; NET.msg='Could not open that match. Try again.'; renderNet(); return false; }
   { const df=myDef(); NET.defKey=df?sel.p[0]:null; await NET.room.presence({role,pick:sel.p[0],def:df}).catch(()=>{}); }
   NET.room.onPeers(ch=>{
     const want=role==='host'?'guest':'host';
     if(NET.friend&&ch.left.some(p=>p.peer===NET.friend.peer)){ NET.friend=null; if(G.mode==='host'||G.mode==='guest'){ NET.msg='Your friend left the match.'; showMenu(); return; } }
     const f=ch.peers.find(p=>!p.isMe&&p.kind==='viewer'&&p.presence.role===want&&(!NET.friend||p.peer===NET.friend.peer)); NET.friend=f||NET.friend&&ch.peers.find(p=>p.peer===NET.friend.peer)||null;
+    if(NET.friend&&!NET.tracked){ NET.tracked=true; track('online_connected_'+role); }
     if(NET.friend){ const fp=NET.friend.presence;
       if(fp.def&&window.YBX){ const k=YBX.register(fp.def); if(k&&NET.myAck!==k){ NET.myAck=k; NET.room.presence({ack:k}).catch(()=>{}); paintCards(); } }
       if(NET.defKey&&fp.ack===NET.defKey){ NET.defKey=null; NET.room.presence({def:null}).catch(()=>{}); } }
     if(sel.mode==='online') renderSel();
-  },()=>{ const inMenu=G.phase==='menu'; NET.msg=inMenu?'Couldn\u2019t find your friend\u2019s match. Check the code, and ask them to keep Yaari Brawl open on their screen.':'Lost connection to the match.'; if(G.mode==='host'||G.mode==='guest'){ const m=NET.msg; showMenu(); NET.msg=m; renderSel(); } else { leaveOnline(); NET.msg=inMenu?'Couldn\u2019t find your friend\u2019s match. Check the code, and ask them to keep Yaari Brawl open on their screen.':'Lost connection to the match.'; renderSel(); } });
+  },()=>{ track(NET.friend?'online_dropped':'online_fail_'+role); const inMenu=G.phase==='menu'; NET.msg=inMenu?'Couldn\u2019t find your friend\u2019s match. Check the code, and ask them to keep Yaari Brawl open on their screen.':'Lost connection to the match.'; if(G.mode==='host'||G.mode==='guest'){ const m=NET.msg; showMenu(); NET.msg=m; renderSel(); } else { leaveOnline(); NET.msg=inMenu?'Couldn\u2019t find your friend\u2019s match. Check the code, and ask them to keep Yaari Brawl open on their screen.':'Lost connection to the match.'; renderSel(); } });
   renderSel(); return true;
 }
 hostBtn.addEventListener('click',async()=>{ if(!sel.p[0]){ NET.msg='Pick your fighter first.'; renderNet(); return; } audio();
@@ -1369,13 +1394,13 @@ function applySnap(s){
   if(!G.fighters||!G.fighters[0]||G.fighters[0].d.key!==s.k[0]||G.fighters[1].d.key!==s.k[1]) G.fighters=[new Fighter(ROSTER[s.k[0]],0),new Fighter(ROSTER[s.k[1]],1)];
   G.fighters.forEach((f,i)=>{ const o=s.f[i]; for(const k of FK) f[k]=o[k]??0; for(const k of RK) f[k]=o[k]!==undefined?G.fighters[o[k]]:null; if(!f.state) f.state='idle'; f.applyAct();
     if(Array.isArray(o.p)) PKS.forEach((k,j)=>f.pose[k]=+o.p[j]||0); f.say=o.say?{txt:String(o.say[0]).slice(0,60),t:+o.say[1]||0}:null; });
-  if(G.phase==='menu'&&s.ph!=='menu'){ over.hidden=true; buildTouch('guest'); touchEl.classList.add('live'); document.body.classList.add('playing'); }
+  if(G.phase==='menu'&&s.ph!=='menu'){ track('match_guest'); over.hidden=true; buildTouch('guest'); touchEl.classList.add('live'); document.body.classList.add('playing'); }
   G.phase=s.ph; G.t=s.gt; G.round=s.rd; G.timer=s.tm; shake=s.sk||0;
   shots=(s.sh||[]).map(([x,y,dir,t])=>({x,y,dir,t})); puddles=(s.pu||[]).map(([x,t,life])=>({x,t,life}));
   clouds=(s.cl||[]).map(([x,w,t,life,seed])=>({x,w,t,life,seed,puffs:mkPuffs(seed,w)}));
   nums=(s.n||[]).map(([x,y,v,c,t])=>({x,y,v:String(v).slice(0,10),c:String(c),t}));
   let mx=NET.lastSeq; for(const e of s.ev||[]) if(e.i>NET.lastSeq){ replay(e); mx=Math.max(mx,e.i); } NET.lastSeq=mx;
-  if(s.ph==='over'&&s.res&&!NET.resShown&&G.t>1.4){ NET.resShown=true; const w=G.fighters[s.res.w], l=G.fighters[1-s.res.w];
+  if(s.ph==='over'&&s.res&&!NET.resShown&&G.t>1.4){ NET.resShown=true; track('finish_guest'); const w=G.fighters[s.res.w], l=G.fighters[1-s.res.w];
     document.getElementById('resultTxt').textContent=w.d.name+' WINS'; document.getElementById('resultSub').textContent=(s.res.w===1?'You win':'Your friend wins')+', '+s.res.ws[s.res.w]+' rounds to '+s.res.ws[1-s.res.w]+'. Waiting for your friend to pick a rematch.';
     document.getElementById('rematch').hidden=true; menuSelect.hidden=true; menuResult.hidden=false; over.hidden=false; }
   if(s.ph!=='over'&&NET.resShown){ NET.resShown=false; over.hidden=true; }
