@@ -261,17 +261,77 @@ body.playing .topnav{display:none}
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script>
 /* Yaari Brawl standalone: phone-to-phone online play.
-   Provides the same small "room" interface the game uses, backed by PeerJS (WebRTC).
-   The host registers the match code as its id; a friend with the same code connects to it. */
+   Provides the same small "room" interface the game uses.
+
+   Two ways to reach the friend, used together:
+   1. Relay: public MQTT brokers over secure WebSocket (wss). Works on any network,
+      including mobile data behind carrier NAT, because it is an ordinary outgoing
+      web connection. Reconnects by itself when the phone comes back to the page.
+   2. Direct: PeerJS (WebRTC). Faster when the networks allow a direct link; used
+      for game data whenever it is open, with the relay kept as backup.
+
+   Every message carries the sender id, a sequence number and the full presence,
+   so it does not matter which path delivers it or whether one is duplicated. */
 (function(){
   if (window.claude) return;
   var PREFIX = 'yaari-brawl-2026-';
+  var TOPIC = 'yaaribrawl2026/';
+  var RELAYS = window.__YB_RELAYS || [
+    'wss://broker.emqx.io:8084/mqtt',
+    'wss://broker.hivemq.com:8884/mqtt',
+    'wss://mqtt.eclipseprojects.io:443/mqtt'
+  ];
   var ICE = { iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
     { urls: 'stun:global.stun.twilio.com:3478' }
   ]};
+  var JOIN_TIMEOUT = window.__YB_JOIN_TIMEOUT || 45000;  // guest waits this long for the host
+  var LOST_AFTER = 10000;                                 // friend silent this long = left
   function noop(){}
+  function rid(n){ var s=''; while(s.length<n) s+=Math.random().toString(36).slice(2); return s.slice(0,n); }
+
+  /* ---------- minimal MQTT 3.1.1 client over WebSocket (QoS 0 only) ---------- */
+  var enc = new TextEncoder(), dec = new TextDecoder();
+  function lenBytes(n){ var out=[]; do { var b=n%128; n=Math.floor(n/128); if(n>0) b|=128; out.push(b); } while(n>0); return out; }
+  function str(s){ var b=enc.encode(s); return [b.length>>8, b.length&255].concat(Array.from(b)); }
+  function packet(type, body){ return new Uint8Array([type].concat(lenBytes(body.length), body)); }
+  function Relay(url, sub, onMsg){
+    var self=this; self.ready=false; self.closed=false; self.ws=null; var buf=new Uint8Array(0), ping=null, retry=null;
+    function connect(){
+      if (self.closed) return; clearTimeout(retry);
+      var ws; try { ws=new WebSocket(url,['mqtt']); } catch(e){ schedule(); return; }
+      self.ws=ws; ws.binaryType='arraybuffer';
+      ws.onopen=function(){ buf=new Uint8Array(0);
+        var body=str('MQTT').concat([4, 2, 0, 60], str('yb'+rid(14)));
+        ws.send(packet(0x10, body)); };
+      ws.onmessage=function(ev){
+        var d=new Uint8Array(ev.data), nb=new Uint8Array(buf.length+d.length); nb.set(buf); nb.set(d,buf.length); buf=nb;
+        for(;;){
+          if (buf.length<2) break;
+          var mul=1, len=0, i=1, b;
+          do { if (i>=buf.length) return; b=buf[i++]; len+=(b&127)*mul; mul*=128; } while(b&128);
+          if (buf.length<i+len) break;
+          var hdr=buf[0], type=hdr>>4, body=buf.slice(i,i+len); buf=buf.slice(i+len);
+          if (type===2){ if (body[1]===0){ ws.send(packet(0x82,[0,1].concat(str(sub),[0]))); } }
+          else if (type===9){ self.ready=true; clearInterval(ping); ping=setInterval(function(){ if(ws.readyState===1) ws.send(new Uint8Array([0xC0,0])); },25000); if (self.onReady) self.onReady(); }
+          else if (type===3){ var tl=(body[0]<<8)|body[1], off=2+tl+((hdr&6)?2:0);
+            try { onMsg(JSON.parse(dec.decode(body.subarray(off))), self); } catch(e){} }
+        }
+      };
+      ws.onclose=function(){ self.ready=false; clearInterval(ping); if (self.ws===ws) schedule(); };
+      ws.onerror=function(){};
+    }
+    function schedule(){ if (self.closed) return; clearTimeout(retry); retry=setTimeout(connect, 1500); }
+    self.send=function(topic, obj){ if (!self.ready || !self.ws || self.ws.readyState!==1) return false;
+      try { self.ws.send(packet(0x30, str(topic).concat(Array.from(enc.encode(JSON.stringify(obj)))))); return true; } catch(e){ return false; } };
+    self.kick=function(){ if (!self.closed && (!self.ws || self.ws.readyState>1)) connect(); };
+    self.close=function(){ self.closed=true; self.ready=false; clearInterval(ping); clearTimeout(retry);
+      try { if (self.ws && self.ws.readyState===1) self.ws.send(new Uint8Array([0xE0,0])); } catch(e){}
+      try { if (self.ws) self.ws.close(); } catch(e){} };
+    connect();
+  }
+
   var lobby = {
     presence: function(){ return Promise.resolve(); },
     peers: function(){ return []; },
@@ -282,26 +342,63 @@ body.playing .topnav{display:none}
     on: function(){ return noop; },
     join: join
   };
+
   function join(name){
     return new Promise(function(resolve, reject){
-      if (typeof Peer === 'undefined') { reject(new Error('PeerJS did not load')); return; }
-      var room = { mine: {}, other: null, otherPres: {}, ls: [], errs: [], conn: null, peer: null, dirty: false, done: false };
+      var role = window.yaariRole === 'guest' ? 'guest' : 'host';
+      var other = role === 'host' ? 'guest' : 'host';
+      var myId = rid(10), q = 0;
+      var room = { mine: {}, other: null, otherPres: {}, lastQ: -1, heard: 0, ls: [], errs: [], dirty: false,
+                   relays: [], best: null, conn: null, peer: null, timers: [], left: false, failed: false };
+      var pubTopic = TOPIC + name + '/' + role, subTopic = TOPIC + name + '/' + other;
+
       function me(){ return { peer: 'me', by: null, isMe: true, sameTab: true, kind: 'viewer', guest: false, presence: room.mine, updatedAt: 0 }; }
-      function them(){ return { peer: room.other, by: null, isMe: false, sameTab: false, kind: 'viewer', guest: false, presence: room.otherPres, updatedAt: Date.now() }; }
+      function them(){ return { peer: room.other, by: null, isMe: false, sameTab: false, kind: 'viewer', guest: false, presence: room.otherPres, updatedAt: room.heard }; }
       function snap(){ return room.other ? [me(), them()] : [me()]; }
       function fire(joined, left, updated){
         var ch = { peers: snap(), joined: joined || [], left: left || [], updated: updated || [] };
         room.ls.slice().forEach(function(fn){ try { fn(ch); } catch (e) { console.error(e); } });
       }
-      function fail(){ room.errs.slice().forEach(function(fn){ try { fn({ code: 'upstream_error', message: 'connection failed' }); } catch (e) {} }); }
-      function flush(){ room.dirty = false; if (room.conn && room.conn.open) { try { room.conn.send(room.mine); } catch (e) {} } }
+      function fail(){ if (room.failed || room.left) return; room.failed = true;
+        room.errs.slice().forEach(function(fn){ try { fn({ code: 'upstream_error', message: 'connection failed' }); } catch (e) {} }); }
+      function dropFriend(){ var id = room.other; if (!id) return; room.other = null; room.otherPres = {}; room.lastQ = -1; room.best = null; fire([], [{ peer: id }]); }
+
+      // ---- receiving (same handler for every path) ----
+      function receive(m, via){
+        if (room.left || !m || typeof m !== 'object' || typeof m.i !== 'string' || m.i === myId) return;
+        if (m.k === 'bye'){ if (m.i === room.other) dropFriend(); return; }
+        if (room.other && m.i !== room.other){ dropFriend(); }   // friend reloaded the page
+        var isNew = !room.other;
+        room.heard = Date.now();
+        if (via && via !== 'direct'){ via.lastRx = Date.now();
+          if (!room.best || !room.best.ready || Date.now() - (room.best.lastRx || 0) > 3000) room.best = via; }
+        if (isNew){ room.other = m.i; room.otherPres = {}; room.lastQ = -1; }
+        var changed = false;
+        if (typeof m.q === 'number' && m.q > room.lastQ && m.p && typeof m.p === 'object' && !Array.isArray(m.p)){
+          room.lastQ = m.q; room.otherPres = Object.freeze(Object.assign({}, m.p)); changed = true; }
+        if (isNew){ fire([them()]); sendAll(); }
+        else if (changed) fire([], [], [them()]);
+      }
+
+      // ---- sending ----
+      function env(k){ return { i: myId, q: q, k: k, p: room.mine }; }
+      function directOpen(){ return room.conn && room.conn.open; }
+      function sendAll(){ var e = env('p');
+        if (directOpen()) { try { room.conn.send(e); } catch (x) {} }
+        room.relays.forEach(function(r){ r.send(pubTopic, e); }); }
+      function sendGame(){ var e = env('p');
+        if (directOpen()) { try { room.conn.send(e); return; } catch (x) {} }
+        if (room.best && room.best.ready && room.best.send(pubTopic, e)) return;
+        room.relays.forEach(function(r){ r.send(pubTopic, e); }); }
+      function flush(){ room.dirty = false; if (!room.left) sendGame(); }
+
       var api = {
         name: name,
         presence: function(patch){
           var next = {}; for (var k in room.mine) next[k] = room.mine[k];
           for (var k2 in patch) { if (patch[k2] === null) delete next[k2]; else next[k2] = patch[k2]; }
-          room.mine = next;
-          if (!room.dirty) { room.dirty = true; setTimeout(flush, 33); }
+          room.mine = next; q++;
+          if (!room.dirty) { room.dirty = true; setTimeout(flush, directOpen() ? 33 : 50); }
           return Promise.resolve();
         },
         peers: snap,
@@ -310,39 +407,81 @@ body.playing .topnav{display:none}
           setTimeout(function(){ fn({ peers: snap(), joined: snap(), left: [], updated: [] }); }, 0);
           return function(){ room.ls = room.ls.filter(function(f){ return f !== fn; }); };
         },
-        connected: function(){ return !!(room.conn && room.conn.open); },
+        connected: function(){ return !!room.other; },
         onConnection: function(){ return noop; },
         emit: function(){ return Promise.resolve(); },
         on: function(){ return noop; },
         leave: function(){
-          room.ls = []; room.errs = [];
-          try { if (room.conn) room.conn.close(); } catch (e) {}
-          try { if (room.peer) room.peer.destroy(); } catch (e) {}
+          if (room.left) return Promise.resolve();
+          var bye = { i: myId, q: q, k: 'bye', p: {} };
+          try { if (directOpen()) room.conn.send(bye); } catch (e) {}
+          room.relays.forEach(function(r){ r.send(pubTopic, bye); });
+          room.left = true; room.ls = []; room.errs = [];
+          room.timers.forEach(function(t){ clearInterval(t); clearTimeout(t); });
+          document.removeEventListener('visibilitychange', onVis); window.removeEventListener('pagehide', onHide);
+          setTimeout(function(){
+            room.relays.forEach(function(r){ r.close(); });
+            try { if (room.conn) room.conn.close(); } catch (e) {}
+            try { if (room.peer) room.peer.destroy(); } catch (e) {}
+          }, 150);
           return Promise.resolve();
         }
       };
+
+      // ---- relay path ----
+      RELAYS.forEach(function(url){
+        var r = new Relay(url, subTopic, function(m, via){ receive(m, via); });
+        r.onReady = function(){ sendAll(); };
+        room.relays.push(r);
+      });
+
+      // ---- direct path (optional) ----
       function attach(c){
-        if (room.conn && room.conn.open) { try { c.close(); } catch (e) {} return; }
+        if (directOpen()) { try { c.close(); } catch (e) {} return; }
         room.conn = c;
-        c.on('open', function(){ room.other = c.peer; room.otherPres = {}; flush(); fire([them()]); });
-        c.on('data', function(d){ if (d && typeof d === 'object' && !Array.isArray(d)) { room.otherPres = Object.freeze(Object.assign({}, d)); fire([], [], [them()]); } });
-        c.on('close', function(){ var id = room.other; room.other = null; room.conn = null; if (id) fire([], [{ peer: id }]); });
+        c.on('open', function(){ sendAll(); });
+        c.on('data', function(d){ receive(d, 'direct'); });
+        c.on('close', function(){ if (room.conn === c) room.conn = null; });
         c.on('error', function(){});
       }
       var hostId = PREFIX + name;
-      function asGuest(){
-        var g = new Peer({ debug: 0, config: ICE });
-        g.on('open', function(){
-          room.peer = g; room.done = true; resolve(api);
-          var c = g.connect(hostId, { serialization: 'json', reliable: true }); attach(c);
-          setTimeout(function(){ if (!room.other) fail(); }, 12000);
-        });
-        g.on('error', function(err){ if (!room.done) reject(err); else if (!room.other) fail(); });
+      function startDirect(){
+        if (typeof Peer === 'undefined') return;
+        try {
+          if (role === 'host'){
+            var p = new Peer(hostId, { debug: 0, config: ICE }); room.peer = p;
+            p.on('connection', attach);
+            p.on('disconnected', function(){ if (!room.left) try { p.reconnect(); } catch (e) {} });
+            p.on('error', function(){});
+          } else {
+            var g = new Peer({ debug: 0, config: ICE }), gOpen = false; room.peer = g;
+            var tryConnect = function(){ if (room.left || directOpen() || g.destroyed || !gOpen) return;
+              try { attach(g.connect(hostId, { serialization: 'json', reliable: true })); } catch (e) {} };
+            g.on('open', function(){ gOpen = true; tryConnect(); });
+            g.on('disconnected', function(){ if (!room.left) try { g.reconnect(); } catch (e) {} });
+            g.on('error', function(){});
+            room.timers.push(setInterval(tryConnect, 5000));
+          }
+        } catch (e) {}
       }
-      if (window.yaariRole === 'guest') { asGuest(); return; }
-      var p = new Peer(hostId, { debug: 0, config: ICE });
-      p.on('open', function(){ room.peer = p; p.on('connection', attach); room.done = true; resolve(api); });
-      p.on('error', function(e){ if (!room.done) { try { p.destroy(); } catch (x) {} reject(e); } });
+      startDirect();
+
+      // ---- heartbeat, liveness, join timeout ----
+      room.timers.push(setInterval(function(){
+        if (room.left) return;
+        sendAll();
+        if (room.other && Date.now() - room.heard > LOST_AFTER) dropFriend();
+      }, 1500));
+      if (role === 'guest') room.timers.push(setTimeout(function(){ if (!room.other) fail(); }, JOIN_TIMEOUT));
+
+      // phone returns from another app (e.g. after sending the code on WhatsApp): reconnect at once
+      function onVis(){ if (document.visibilityState === 'visible'){ room.relays.forEach(function(r){ r.kick(); });
+        try { if (room.peer && room.peer.disconnected && !room.peer.destroyed) room.peer.reconnect(); } catch (e) {} sendAll(); } }
+      function onHide(){ api.leave(); }
+      document.addEventListener('visibilitychange', onVis);
+      window.addEventListener('pagehide', onHide);
+
+      resolve(api);
     });
   }
   window.claude = { use: function(n){ return Promise.resolve(n === 'room' ? lobby : null); } };
@@ -979,8 +1118,8 @@ function renderNet(){
   if(NET.avail==='wait'){ netStatus.textContent='Connecting…'; return; }
   if(NET.avail!==true){ netStatus.textContent='Online play couldn\u2019t load. Check your internet connection and reload. You can still play vs computer.'; return; }
   if(NET.role==='host'){ const f=NET.friend;
-    netStatus.textContent=f&&f.presence.pick?'Your friend picked '+ROSTER[f.presence.pick].name+'. Press Fight!':f?'Your friend joined and is picking a fighter…':'Match code '+NET.code.toUpperCase()+'. Send it to a friend and wait for them to join…'; fightBtn.disabled=!(f&&f.presence.pick&&sel.p[0]); return; }
-  if(NET.role==='guest'){ netStatus.textContent=NET.friend?'Joined '+NET.code.toUpperCase()+'. Waiting for your friend to start the fight…':'Joining…'; return; }
+    netStatus.textContent=f&&f.presence.pick?'Your friend picked '+ROSTER[f.presence.pick].name+'. Press Fight!':f?'Your friend joined and is picking a fighter…':'Match code '+NET.code.toUpperCase()+'. Send it to your friend, then come back to this screen and wait for them to join…'; fightBtn.disabled=!(f&&f.presence.pick&&sel.p[0]); return; }
+  if(NET.role==='guest'){ netStatus.textContent=NET.friend?'Joined '+NET.code.toUpperCase()+'. Waiting for your friend to start the fight…':'Looking for match '+NET.code.toUpperCase()+'… keep this screen open.'; return; }
   const open=(NET.lobby.peers()||[]).filter(p=>!p.isMe&&p.kind==='viewer'&&typeof p.presence.host==='string'&&/^[a-z0-9]{4}$/.test(p.presence.host));
   netStatus.textContent=NET.msg||(sel.p[0]?(open.length?'Join a friend’s match, or host your own:':'Host a match, or type a friend\u2019s code to join theirs.'):'Pick your fighter first.');
   for(const p of open){ const b=document.createElement('button'); const pk=ROSTER[p.presence.pick]; b.textContent='Join '+p.presence.host.toUpperCase()+(pk?' · vs '+pk.name:''); b.disabled=!sel.p[0]; b.addEventListener('click',()=>joinMatch(p.presence.host)); netList.append(b); }
@@ -995,7 +1134,7 @@ async function openRoom(code,role){
     if(NET.friend&&ch.left.some(p=>p.peer===NET.friend.peer)){ NET.friend=null; if(G.mode==='host'||G.mode==='guest'){ NET.msg='Your friend left the match.'; showMenu(); return; } }
     const f=ch.peers.find(p=>!p.isMe&&p.kind==='viewer'&&p.presence.role===want&&(!NET.friend||p.peer===NET.friend.peer)); NET.friend=f||NET.friend&&ch.peers.find(p=>p.peer===NET.friend.peer)||null;
     if(sel.mode==='online') renderSel();
-  },()=>{ const inMenu=G.phase==='menu'; NET.msg=inMenu?'Couldn\u2019t reach that match. Check the code and try again.':'Lost connection to the match.'; if(G.mode==='host'||G.mode==='guest'){ const m=NET.msg; showMenu(); NET.msg=m; renderSel(); } else { leaveOnline(); NET.msg=inMenu?'Couldn\u2019t reach that match. Check the code and try again.':'Lost connection to the match.'; renderSel(); } });
+  },()=>{ const inMenu=G.phase==='menu'; NET.msg=inMenu?'Couldn\u2019t find your friend\u2019s match. Check the code, and ask them to keep Yaari Brawl open on their screen.':'Lost connection to the match.'; if(G.mode==='host'||G.mode==='guest'){ const m=NET.msg; showMenu(); NET.msg=m; renderSel(); } else { leaveOnline(); NET.msg=inMenu?'Couldn\u2019t find your friend\u2019s match. Check the code, and ask them to keep Yaari Brawl open on their screen.':'Lost connection to the match.'; renderSel(); } });
   renderSel(); return true;
 }
 hostBtn.addEventListener('click',async()=>{ if(!sel.p[0]){ NET.msg='Pick your fighter first.'; renderNet(); return; } audio();
